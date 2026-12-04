@@ -373,6 +373,20 @@ class Update(Entity):
         await mqtt_client.publish(state_topic, payload=payload, retain=False)
         await mqtt_client.publish(json_attr_topic, payload=payload, retain=False)
 
+    async def publish_upload_failed(self, mqtt_client, ver):
+        """Ends the progress publish_progress() started: without it Home Assistant keeps showing the update as in
+        progress until the node registers again."""
+        payload = json.dumps(
+            {
+                "installed_version": self.node.sw_version,
+                "latest_version": ver or self.node.sw_version,
+                "in_progress": False,
+                "update_percentage": None,
+            }
+        )
+        await mqtt_client.publish(self.get_state_topic(), payload=payload, retain=False)
+        await mqtt_client.publish(self.get_json_attributes_topic(), payload=payload, retain=False)
+
     async def mqtt_initial_publish(self, mqtt_client):
         await self.publish_version(mqtt_client, None)
 

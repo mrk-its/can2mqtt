@@ -1,4 +1,6 @@
 # v0.2.13 - unreleased
+- fix the update entity staying "in progress" at 100 % in Home Assistant after a failed firmware
+  upload (until the node registered again): a failed upload now publishes `in_progress: false`
 - numbers: Home Assistant gets the number's own `min` / `max` / `step` (metadata `0x09..0x0B` of
   esphome-canopen `canopen_entities`; nodes without them: the range of a scaled encoding). The
   encoding range (`0x07` / `0x08`) is no longer sent as `min_value` / `max_value`, which Home

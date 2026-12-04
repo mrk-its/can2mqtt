@@ -584,6 +584,7 @@ async def firmware_upload(
         logger.warning("node %d doesn't exist", node_id)
         return
     node.firmware_upload_running = True  # pauses the remote log reader
+    uploaded = False
     try:
         logger.info("Upload of %d bytes to node %d started", len(payload), node_id)
         t = time.time()
@@ -602,6 +603,7 @@ async def firmware_upload(
             await program_download.upload(node, payload)
         else:
             payload = await legacy_upload(node, payload, compress)
+        uploaded = True
         dt = time.time() - t
         logger.info(
             "Successfuly uploaded %d bytes to node %d, (%.1f seconds, %.0f bytes/sec)",
@@ -617,6 +619,10 @@ async def firmware_upload(
         if mqtt_client:
             node.update_entity.disable_upload = False
             await node.update_entity.publish_config(mqtt_client)
+            if not uploaded:
+                # on success the node reboots and its registration publishes the versions
+                rev, _ = FIRMWARE_MAP.get(node_id, (None, None))
+                await node.update_entity.publish_upload_failed(mqtt_client, rev)
 
 
 def parse_nmt_command(payload: bytes) -> int:

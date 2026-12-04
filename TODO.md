@@ -13,6 +13,8 @@ the node reports no compression via 0x3000:5, and the MD5 matches. Possible impr
 - **Surface upload errors in Home Assistant.** `firmware_upload()` only logs failures (e.g. the SDO abort a node
   sends for a non-MCUboot image) and re-enables the update entity, so HA shows no error. Publish the failure
   reason in the update entity state (e.g. `release_summary`) or clear `in_progress` with an error.
+  (`in_progress` is cleared after a failed upload since 2026-12-05: `Update.publish_upload_failed()`; the error
+  itself still isn't shown.)
 - **Report progress after retransmissions.** In the SDO client (`mrk-its/canopen-asyncio`,
   `canopen/sdo/client.py`), `BlockDownloadStream._block_ack()` calls `progress()` only when the
   whole block was acknowledged (`ackseq == blksize`). On a partial ack it goes through `_retransmit()`

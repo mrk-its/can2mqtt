@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import os
 import struct
 import sys
@@ -194,5 +195,65 @@ def test_failed_upload_is_contained():
         await c2m.firmware_upload(network_of(bench), NODE_ID, IMAGE)
         assert not bench.fake.started
         assert not bench.node.firmware_upload_running
+
+    run_bench(test)
+
+
+class RecordingMqtt:
+    def __init__(self):
+        self.messages = []
+
+    async def publish(self, topic, payload=None, retain=False):
+        self.messages.append((topic, payload))
+
+    def last(self, topic):
+        return next(json.loads(payload) for t, payload in reversed(self.messages) if t == topic)
+
+
+def _update_entity(node):
+    from can2mqtt.entities import Update
+
+    node.availability_topic = "can2mqtt/node_avail_005"
+    node.device_name = "fake"
+    node.sw_version = "1.0"
+    node.hw_version = None
+    return Update(node, 255, "can2mqtt", 0)
+
+
+def test_failed_upload_ends_progress(monkeypatch):
+    """After a failed upload Home Assistant must not keep showing the update in progress: on success the node's
+    registration publishes the versions, on failure nothing would."""
+
+    async def test(bench):
+        bench.node.program_download = True
+        bench.fake.corrupt_crc = True
+        mqtt = RecordingMqtt()
+        entity = bench.node.update_entity = _update_entity(bench.node)
+        entity.disable_upload = True
+        monkeypatch.setitem(c2m.FIRMWARE_MAP, NODE_ID, ("2.0", "/config/fake.bin"))
+        await c2m.firmware_upload(network_of(bench), NODE_ID, IMAGE, mqtt)
+        assert not bench.fake.started
+        expected = {
+            "installed_version": "1.0",
+            "latest_version": "2.0",
+            "in_progress": False,
+            "update_percentage": None,
+        }
+        assert mqtt.last(entity.get_json_attributes_topic()) == expected
+        assert mqtt.last(entity.get_state_topic()) == expected
+        assert not entity.disable_upload
+
+    run_bench(test)
+
+
+def test_successful_upload_leaves_versions_to_registration(monkeypatch):
+    async def test(bench):
+        bench.node.program_download = True
+        mqtt = RecordingMqtt()
+        entity = bench.node.update_entity = _update_entity(bench.node)
+        monkeypatch.setitem(c2m.FIRMWARE_MAP, NODE_ID, ("2.0", "/config/fake.bin"))
+        await c2m.firmware_upload(network_of(bench), NODE_ID, IMAGE, mqtt)
+        assert bench.fake.staged == IMAGE
+        assert all(topic != entity.get_state_topic() for topic, _ in mqtt.messages)
 
     run_bench(test)
