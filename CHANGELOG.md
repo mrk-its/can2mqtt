@@ -1,4 +1,8 @@
 # v0.2.13 - unreleased
+- fix the firmware offered for a node after its file was replaced by a build with a lower version (e.g. built with an
+  older ESPHome): the old version stayed known for the file, the install sent the new one and Home Assistant then
+  offered the old version as an update. Also: a deleted firmware file is forgotten (an install no longer tries it),
+  also for files found at startup
 - fix the update entity staying "in progress" at 100 % in Home Assistant after a failed firmware
   upload (until the node registered again): a failed upload now publishes `in_progress: false`
 - fix the MQTT password (`-s mqtt://user:password@host`) logged in clear text at startup, by

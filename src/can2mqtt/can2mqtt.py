@@ -54,7 +54,10 @@ TOPIC_RE = re.compile("([\w-]+)/can_([0-9a-fA-F]{1,7})/(.*)")
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
+# node id -> (version, path) of the firmware an install sends: the highest version among FIRMWARE_FILES[node id]
 FIRMWARE_MAP = defaultdict(lambda: (None, None))
+# node id -> {path: version} of every firmware file in the firmware directory (paths as str)
+FIRMWARE_FILES = defaultdict(dict)
 
 
 WATCHDOG_TIMEOUT_EXIT_CODE = 42
@@ -831,18 +834,34 @@ class FirmwareHandler(firmware_scanner.BaseFirmwareEventHandler):
                 node.update_entity.publish_version(self.mqtt_client, ver)
             )
 
+    def _update(self, node_id):
+        """FIRMWARE_MAP from the node's files, then the version to Home Assistant (the same one the node's
+        registration publishes)."""
+        files = FIRMWARE_FILES.get(node_id)
+        if files:
+            path, ver = max(files.items(), key=lambda item: item[1])
+            FIRMWARE_MAP[node_id] = (ver, path)
+        else:
+            FIRMWARE_FILES.pop(node_id, None)
+            FIRMWARE_MAP.pop(node_id, None)
+        self.publish_version(node_id, FIRMWARE_MAP[node_id][0] if node_id in FIRMWARE_MAP else None)
+
     def on_delete_firmware(self, path):
+        path = str(path)
         logger.info("remove firmware: %s", path)
-        for node_id, (rev, _path) in FIRMWARE_MAP.items():
-            if _path == path:
-                return self.publish_version(node_id, None)
+        for node_id in [n for n, files in FIRMWARE_FILES.items() if path in files]:
+            del FIRMWARE_FILES[node_id][path]
+            self._update(node_id)
 
     def on_new_firmware(self, path, node_id, ver):
+        # a rewritten file replaces what was known about it, whatever its version: it's what an install sends
+        path = str(path)
         logger.info("new_firmware: %s, node_id: %s, ver: %s", path, node_id, ver)
-        _ver, _ = FIRMWARE_MAP[node_id]
-        if not _ver or _ver < ver:
-            FIRMWARE_MAP[node_id] = (ver, path)
-        self.publish_version(node_id, ver)
+        for other in [n for n, files in FIRMWARE_FILES.items() if path in files and n != node_id]:
+            del FIRMWARE_FILES[other][path]  # the file now holds another node's firmware
+            self._update(other)
+        FIRMWARE_FILES[node_id][path] = ver
+        self._update(node_id)
 
 
 async def start(
