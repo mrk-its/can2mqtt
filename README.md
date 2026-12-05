@@ -23,6 +23,9 @@ This project tries to fill the gap and provides tools for easy exposing ESPHome 
 
 [![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fmrk-its%2Fcan2mqtt)
 
+Two add-on repositories: `https://github.com/mrk-its/can2mqtt` (stable) and `https://github.com/mrk-its/can2mqtt#dev`
+(beta: pre-releases, and every stable release too).
+
 ## Manual installation
 
 ```
@@ -124,6 +127,19 @@ The level can also be set over MQTT: `mosquitto_pub -t homeassistant/node_cmd_01
 Developer documentation (architecture, design notes) is in [docs/](docs/README.md).
 
 Local setup (virtualenv, tests): [docs/README.md#development-setup](docs/README.md#development-setup).
+
+# Releasing
+
+Write each change into `CHANGELOG.md` under `# vX.Y.Z - unreleased` on `dev`. Then, on `dev`:
+
+```sh
+scripts/release.sh 0.2.13-b9   # beta: a GitHub pre-release, offered by the dev add-on repository
+scripts/release.sh 0.2.13      # stable: offered by both
+```
+
+The `Publish` workflow tests, builds and pushes the images and only then writes the version to `config.yaml` on the
+channel's branch, which is what makes Home Assistant offer the update. No manual version commits. Details:
+[docs/specs/releases.md](docs/specs/releases.md).
 
 # Support
 

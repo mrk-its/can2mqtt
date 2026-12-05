@@ -1,4 +1,8 @@
 # v0.2.13 - unreleased
+- releases: one `scripts/release.sh` run publishes a release; Home Assistant offers a version only after its images
+  are on Docker Hub, and tests run before every release. The image is built with the new Home Assistant build
+  actions on the `ghcr.io/home-assistant/base:3.23` base image. The add-on no longer lists `i386`, which never had an
+  image
 - fix the update entity staying "in progress" at 100 % in Home Assistant after a failed firmware
   upload (until the node registered again): a failed upload now publishes `in_progress: false`
 - fix the MQTT password (`-s mqtt://user:password@host`) logged in clear text at startup, by

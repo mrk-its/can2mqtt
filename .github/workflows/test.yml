@@ -2,17 +2,47 @@ name: "Test"
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
-  build:
-    name: Test build
+  pytest:
+    name: pytest
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout the repository
-        uses: actions/checkout@v3
-      - name: Test build
-        uses: home-assistant/builder@master
+      - uses: actions/checkout@v6
         with:
-          args: |
-            --test \
-            --amd64 --aarch64 \
-            --target .
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: pip install ".[dev]"
+      - name: pytest
+        run: pytest tests
+
+  build:
+    name: Test build ${{ matrix.arch }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Test build
+        uses: home-assistant/builder/actions/build-image@2026.09.0
+        with:
+          arch: ${{ matrix.arch }}
+          container-registry-password: unused
+          cosign: "false"
+          image: docker.io/mrkits/image-${{ matrix.arch }}-can2mqtt
+          image-tags: test
+          push: "false"
+          version: test

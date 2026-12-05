@@ -20,7 +20,6 @@ arch:
   - amd64
     #- armhf
     #- armv7
-  - i386
 
 map:
   - addon_config
