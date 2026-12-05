@@ -6,10 +6,17 @@
 #   scripts/release.sh 0.2.13      stable: renames that heading to "# v0.2.13 - YYYY-MM-DD", commits and pushes it,
 #                                  releases v0.2.13
 #
+# --yes skips the confirmation (needed without a terminal, e.g. `! scripts/release.sh --yes 0.2.13-b9` in Claude Code).
+# Re-running after a failure is fine: an existing tag on HEAD is reused.
 # Runs with your own `gh` login: a release created by a workflow (GITHUB_TOKEN) would not trigger publish.yml.
 set -euo pipefail
 
-usage() { echo "usage: $0 X.Y.Z-bN | X.Y.Z" >&2; exit 1; }
+usage() { echo "usage: $0 [--yes] X.Y.Z-bN | X.Y.Z" >&2; exit 1; }
+yes=
+if [[ "${1:-}" == --yes || "${1:-}" == -y ]]; then
+    yes=1
+    shift
+fi
 [[ $# -eq 1 ]] || usage
 version=$1
 if [[ "$version" =~ ^([0-9]+\.[0-9]+\.[0-9]+)-b[0-9]+$ ]]; then
@@ -27,9 +34,19 @@ cd "$(git rev-parse --show-toplevel)"
 git diff --quiet HEAD -- || { echo "uncommitted changes" >&2; exit 1; }
 git fetch -q origin dev --tags
 [[ "$(git rev-parse HEAD)" == "$(git rev-parse origin/dev)" ]] || { echo "dev is not at origin/dev" >&2; exit 1; }
-if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-    echo "tag $tag exists" >&2
+# the GitHub repository of `origin` (gh can't pick one itself when there are several remotes)
+repo=$(git remote get-url origin | sed -E 's#^.*github\.com[:/]##; s#\.git$##')
+if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+    echo "release $tag exists" >&2
     exit 1
+fi
+tag_exists=
+if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+    if [[ "$(git rev-parse "$tag^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+        echo "tag $tag exists on another commit" >&2
+        exit 1
+    fi
+    tag_exists=1
 fi
 
 # the CHANGELOG.md section of $base: from its heading to the next "# v" heading
@@ -49,10 +66,13 @@ echo "$channel release $tag from $(git log -1 --format='%h %s')"
 echo "--- release notes ---"
 echo "$notes"
 echo "---------------------"
-read -r -p "Create the release? [y/N] " answer
-[[ "$answer" == y || "$answer" == Y ]] || exit 1
+if [[ -z "$yes" ]]; then
+    [[ -t 0 ]] || { echo "no terminal to confirm on: run with --yes" >&2; exit 1; }
+    read -r -p "Create the release in $repo? [y/N] " answer
+    [[ "$answer" == y || "$answer" == Y ]] || exit 1
+fi
 
-if [[ "$channel" == stable && "$heading" == "$unreleased" ]]; then
+if [[ "$channel" == stable && "$heading" == "$unreleased" && -z "$tag_exists" ]]; then
     sed -i "s/^$unreleased\$/$released/" CHANGELOG.md
     git commit -q -m "changelog: v$base" CHANGELOG.md
     git push -q origin HEAD:dev
@@ -60,7 +80,7 @@ fi
 
 flags=()
 [[ "$channel" == beta ]] && flags+=(--prerelease)
-git tag "$tag"
+[[ -n "$tag_exists" ]] || git tag "$tag"
 git push -q origin "refs/tags/$tag"
-gh release create "$tag" --verify-tag --title "$tag" --notes "$notes" "${flags[@]}"
-echo "publish.yml is running: gh run watch \$(gh run list --workflow publish.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
+gh release create "$tag" --repo "$repo" --verify-tag --title "$tag" --notes "$notes" "${flags[@]}"
+echo "publish.yml is running: gh run watch \$(gh run list --repo $repo --workflow publish.yml --limit 1 --json databaseId --jq '.[0].databaseId')"
