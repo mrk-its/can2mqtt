@@ -420,7 +420,7 @@ async def registration_task(
                 await publish_node_availability(
                     mqtt_client, mqtt_topic_prefix, node, force=True
                 )
-    except SdoCommunicationError as e:
+    except (SdoAbortedError, SdoCommunicationError) as e:
         logger.warning("node: %02x: %r", node.id, e)
     except Exception:
         logger.exception("node: %02x: unknown exception", node.id)
@@ -661,6 +661,33 @@ def send_nmt_command(can_network, node_id: int, cmd: int):
 background_tasks = set()
 
 
+async def republish_states(mqtt_client, can_network):
+    """After a Home Assistant restart: publish every entity's state and the nodes' availability. A node
+    that doesn't answer SDO is logged and skipped (its other entities too, each would time out again),
+    isn't announced online and is registered again by can_reader(); the others go on."""
+    failed = set()
+    for entity in Entity.entities():
+        if entity.node.id in failed:
+            continue
+        try:
+            await entity.mqtt_initial_publish(mqtt_client)
+        except (SdoAbortedError, SdoCommunicationError) as e:
+            logger.warning(
+                "node %02x: can't read state of %r, skipping the node: %r",
+                entity.node.id,
+                entity,
+                e,
+            )
+            failed.add(entity.node.id)
+            # can_reader() registers it again (retried until it answers), which publishes its states
+            # and availability
+            entity.node.is_initialized = False
+    for node_id in can_network.scanner.nodes:
+        node = can_network.get(node_id)
+        if node and node.is_supported and node_id not in failed:
+            await mqtt_client.publish(node.availability_topic, payload="online")
+
+
 async def mqtt_reader(mqtt_client, can_network, mqtt_topic_prefix):
     NODE_CMD = re.compile(
         f"{mqtt_topic_prefix}/node_cmd_([0-9a-f]{{3}})/(nmt|firmware|write|update|log_level)(/.*)?$"
@@ -689,14 +716,7 @@ async def mqtt_reader(mqtt_client, can_network, mqtt_topic_prefix):
                     await publish_can2mqtt_status(
                         mqtt_client, mqtt_topic_prefix, "online"
                     )
-                    for entity in Entity.entities():
-                        await entity.mqtt_initial_publish(mqtt_client)
-                    for node_id in can_network.scanner.nodes:
-                        node = can_network.get(node_id)
-                        if node and node.is_supported:
-                            await mqtt_client.publish(
-                                node.availability_topic, payload="online"
-                            )
+                    await republish_states(mqtt_client, can_network)
                 continue
 
             entity = CommandMixin.get_entity_by_cmd_topic(message.topic.value)

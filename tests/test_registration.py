@@ -198,3 +198,103 @@ def test_can_reader_registers_nodes_seen_on_the_bus(monkeypatch, watchdog):
         node = network[node_id]
         assert node.is_initialized and node.register_task is None
         assert availability_of(mqtt, node) == ["online"]
+
+
+
+class FakeEntity:
+    """An entity whose state read fails (fails > 0 times) like an SDO timeout of a node that doesn't answer."""
+
+    def __init__(self, node, calls, fails=0):
+        self.node, self.calls, self.fails = node, calls, fails
+
+    async def mqtt_initial_publish(self, mqtt_client):
+        self.calls.append(self)
+        if self.fails:
+            self.fails -= 1
+            raise c2m.SdoAbortedError(0x05040000)
+
+
+def test_republish_states_skips_a_node_that_doesnt_answer_sdo(monkeypatch):
+    """Home Assistant birth message: a node failing SDO doesn't end mqtt_reader() (issue #21), it is
+    skipped, not announced online and left for can_reader() to register again."""
+    calls = []
+    dead, alive = fake_node(2), fake_node(3)
+    for node in dead, alive:
+        node.is_supported = node.is_initialized = True
+    entities = [FakeEntity(dead, calls, fails=1), FakeEntity(dead, calls), FakeEntity(alive, calls)]
+    monkeypatch.setattr(c2m.Entity, "entities", classmethod(lambda cls: entities))
+    nodes = {2: dead, 3: alive}
+    network = SimpleNamespace(scanner=SimpleNamespace(nodes=list(nodes)), get=nodes.get)
+    mqtt = FakeMqtt()
+
+    asyncio.run(c2m.republish_states(mqtt, network))
+
+    assert calls == [entities[0], entities[2]]  # the dead node's other entity skipped
+    assert availability_of(mqtt, alive) == ["online"]
+    assert availability_of(mqtt, dead) == []
+    assert not dead.is_initialized
+    assert alive.is_initialized
+
+
+def test_sdo_abort_during_registration_is_a_warning(monkeypatch, caplog):
+    async def register_node(mqtt_client, mqtt_topic_prefix, can_network, node):
+        raise c2m.SdoAbortedError(0x05040000)
+
+    monkeypatch.setattr(c2m, "register_node", register_node)
+    node = fake_node(5)
+    asyncio.run(register_all(FakeMqtt(), [node], asyncio.Semaphore(4)))
+    assert not node.is_initialized and node.register_task is None
+    records = [r for r in caplog.records if r.name == c2m.logger.name and r.levelname != "INFO"]
+    assert [(r.levelname, r.exc_info) for r in records] == [("WARNING", None)]
+
+
+def test_node_failing_the_republish_is_registered_again(monkeypatch, watchdog):
+    """can_reader() on a virtual bus: a registered node times out in republish_states(), keeps sending
+    heartbeats, is registered again and announced online."""
+    node_id = 0x11
+    registered = []
+    calls = []
+
+    async def register_node(mqtt_client, mqtt_topic_prefix, can_network, node):
+        node.is_supported = True
+        node.is_initialized = True
+        registered.append(node.id)
+
+    monkeypatch.setattr(c2m, "register_node", register_node)
+
+    async def run():
+        channel = f"registration-{uuid.uuid4()}"
+        network = canopen.Network()
+        network.connect(interface="virtual", channel=channel, loop=asyncio.get_running_loop())
+        bus = can.Bus(interface="virtual", channel=channel)
+        mqtt = FakeMqtt()
+        reader = asyncio.create_task(c2m.can_reader(network, mqtt, PREFIX, asyncio.Semaphore(2)))
+        loop = asyncio.get_running_loop()
+
+        async def heartbeats_until(count):
+            end = loop.time() + 10
+            while len(registered) < count:
+                assert loop.time() < end, "timeout"
+                bus.send(can.Message(arbitration_id=0x700 + node_id, data=[5], is_extended_id=False))
+                await asyncio.sleep(0.2)
+            await asyncio.sleep(0.1)
+
+        try:
+            await heartbeats_until(1)
+            node = network[node_id]
+            entities = [FakeEntity(node, calls, fails=1)]
+            monkeypatch.setattr(c2m.Entity, "entities", classmethod(lambda cls: entities))
+            mqtt.published.clear()
+            await c2m.republish_states(mqtt, network)
+            assert availability_of(mqtt, node) == []
+            await heartbeats_until(2)
+            return node, mqtt
+        finally:
+            reader.cancel()
+            bus.shutdown()
+            network.disconnect()
+
+    node, mqtt = asyncio.run(run())
+    assert registered == [node_id, node_id]
+    assert node.is_initialized and node.register_task is None
+    assert availability_of(mqtt, node) == ["online"]
