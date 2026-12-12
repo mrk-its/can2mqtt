@@ -69,6 +69,7 @@ heartbeat tracking.
 ## Workflow
 
 - Work on feature branches, PRs go into `dev` (not `main`, which is the stable add-on branch and lags behind).
+  `dev` is the GitHub default branch: `Fixes #N` in a commit closes the issue as soon as it lands on `dev`.
 - Every user-visible change gets an entry in `CHANGELOG.md` under `# vX.Y.Z - unreleased` on `dev`.
 - Releases: `scripts/release.sh <version>` on `dev` (`0.2.13-b9` beta, `0.2.13` stable). The `Publish` workflow sets
   `config.yaml`'s `version` after the images are pushed; don't commit version bumps by hand
