@@ -49,7 +49,7 @@ ESPHOME_PRODUCT_CODE = 0x6BDFA1D9
 logger = logging.getLogger("can2mqtt.entities")
 
 
-TOPIC_RE = re.compile("([\w-]+)/can_([0-9a-fA-F]{1,7})/(.*)")
+TOPIC_RE = re.compile(r"([\w-]+)/can_([0-9a-fA-F]{1,7})/(.*)")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
