@@ -1,4 +1,4 @@
-# v0.2.13 - unreleased
+# v0.2.13 - 2026-12-12
 - fix can2mqtt exiting when the MQTT connection is refused (e.g. while Home Assistant's Mosquitto starts) or
   lost: it connects again (after 2 s, growing to every 10 s) and then republishes discovery configs, states and
   availability. The CAN side keeps running meanwhile: nodes aren't registered again (#17)
