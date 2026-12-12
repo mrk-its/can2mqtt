@@ -1,4 +1,7 @@
 # v0.2.13 - unreleased
+- fix can2mqtt exiting when a node didn't answer SDO while states were republished after a Home Assistant
+  restart: the node is skipped and registered again, the other nodes go on. An SDO abort during registration is
+  logged as a warning instead of an "unknown exception" traceback (#21)
 - releases: one `scripts/release.sh` run publishes a release; Home Assistant offers a version only after its images
   are on Docker Hub, and tests run before every release. The image is built with the new Home Assistant build
   actions on the `ghcr.io/home-assistant/base:3.23` base image. The add-on no longer lists `i386`, which never had an
