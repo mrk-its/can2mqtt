@@ -109,7 +109,8 @@ node is refreshed about once every N seconds without a burst of SDO traffic. Onl
 `refresh_eligible()` holds: supported, registered, no registration running, `online`, no firmware
 upload. An SDO error is logged and the node waits for its next turn; it isn't registered again and its
 availability isn't changed (it still sends heartbeats). A reboot during the refresh (`reload_count`)
-stops it, registration publishes the states.
+stops it, registration publishes the states; so does a node that stops being eligible, e.g. a firmware
+upload starting (it holds the node's SDO lock for the whole image, the refresher would wait for it).
 
 ## MQTT
 

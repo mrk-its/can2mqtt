@@ -418,3 +418,18 @@ def test_state_refresher_waits_when_no_node_is_ready(monkeypatch):
 def test_start_rejects_a_negative_state_refresh_interval():
     with pytest.raises(ValueError):
         asyncio.run(c2m.start(state_refresh_interval=-1))
+
+
+def test_refresh_node_states_stops_when_a_firmware_upload_starts(monkeypatch):
+    calls = []
+    node = refresh_node(2)
+
+    class UploadStartingEntity(FakeEntity):
+        async def mqtt_initial_publish(self, mqtt_client):
+            await super().mqtt_initial_publish(mqtt_client)
+            node.firmware_upload_running = True
+
+    entities = [UploadStartingEntity(node, calls), FakeEntity(node, calls)]
+    monkeypatch.setattr(c2m.Entity, "entities", classmethod(lambda cls: entities))
+    asyncio.run(c2m.refresh_node_states(FakeMqtt(), node))
+    assert calls == entities[:1]

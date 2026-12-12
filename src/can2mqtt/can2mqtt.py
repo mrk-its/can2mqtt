@@ -708,8 +708,10 @@ async def refresh_node_states(mqtt_client, node):
     for entity in Entity.entities():
         if entity.node.id != node.id:
             continue
-        if node.reload_count != reload_count:
-            return  # rebooted: registration publishes its states
+        if node.reload_count != reload_count or not refresh_eligible(node):
+            # rebooted (registration publishes its states), firmware upload started (it holds the SDO
+            # lock for the whole image), went offline, ...
+            return
         try:
             await entity.mqtt_initial_publish(mqtt_client)
         except (SdoAbortedError, SdoCommunicationError) as e:
