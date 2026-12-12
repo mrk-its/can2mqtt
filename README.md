@@ -127,8 +127,8 @@ The level can also be set over MQTT: `mosquitto_pub -t homeassistant/node_cmd_01
 State changes reach Home Assistant as CAN messages (TPDOs) sent by the node. If they are lost, e.g. while a
 network CAN gateway restarts, Home Assistant shows the old state until the next change. As a safety net,
 option `state_refresh_interval` / `--state-refresh-interval N` makes can2mqtt re-read all states about every
-`N` seconds (off by default). The nodes are read one at a time, spread over the interval, e.g. with `300`
-and 10 nodes one node every 30 s.
+`N` seconds (add-on: 300 by default, CLI: off by default, `0` turns it off). The nodes are read one at a time,
+spread over the interval, e.g. with `300` and 10 nodes one node every 30 s.
 
 # Development
 

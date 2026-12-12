@@ -31,6 +31,7 @@ options:
   mqtt_server: mqtt://mqtt:mqtt@core-mosquitto
   mqtt_topic_prefix: homeassistant
   firmware_dir: /config
+  state_refresh_interval: 300
 
 schema:
   interface: str

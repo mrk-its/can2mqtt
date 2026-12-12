@@ -101,8 +101,8 @@ supervisor / add-on).
 
 ### State refresh
 
-With `--state-refresh-interval N` (add-on: `state_refresh_interval`, default 0 = off) `start()` runs
-`state_refresher()` next to `can_reader()` and `mqtt_reader()`. It re-reads entity states over SDO
+With `--state-refresh-interval N` (add-on: `state_refresh_interval`, default 300; CLI default 0 = off)
+`start()` runs `state_refresher()` next to `can_reader()` and `mqtt_reader()`. It re-reads entity states over SDO
 (`mqtt_initial_publish()`) and publishes them, a safety net for TPDOs lost while the CAN link was down
 (issue #23). One node at a time, round robin by node id, `N / number_of_nodes` seconds apart, so each
 node is refreshed about once every N seconds without a burst of SDO traffic. Only nodes for which
