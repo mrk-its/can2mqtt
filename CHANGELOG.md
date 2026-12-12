@@ -1,4 +1,6 @@
 # v0.2.13 - unreleased
+- fix the add-on not starting with `interface: udp_multicast` ("msgpack not installed"): can2mqtt now depends on
+  `python-can[multicast]`, which installs `msgpack` (#22)
 - fix can2mqtt exiting when a node didn't answer SDO while states were republished after a Home Assistant
   restart: the node is skipped and registered again, the other nodes go on. An SDO abort during registration is
   logged as a warning instead of an "unknown exception" traceback (#21)
