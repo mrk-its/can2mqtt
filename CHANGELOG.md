@@ -1,4 +1,7 @@
 # v0.2.13 - unreleased
+- new option `state_refresh_interval` / `--state-refresh-interval N` (off by default): re-read all entity
+  states about every `N` seconds, one node at a time, so Home Assistant catches up with state changes whose
+  CAN messages were lost, e.g. while a network CAN gateway restarted (#23)
 - fix the add-on not starting with `interface: udp_multicast` ("msgpack not installed"): can2mqtt now depends on
   `python-can[multicast]`, which installs `msgpack` (#22)
 - fix can2mqtt exiting when a node didn't answer SDO while states were republished after a Home Assistant

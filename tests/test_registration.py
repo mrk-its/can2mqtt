@@ -41,6 +41,7 @@ def fake_node(node_id):
         availability_topic=f"{PREFIX}/can_{node_id:03x}/availability",
         ntm_state_entity=None,
         log_stop=None,
+        firmware_upload_running=False,
         tpdo=SimpleNamespace(map={}),
     )
 
@@ -298,3 +299,122 @@ def test_node_failing_the_republish_is_registered_again(monkeypatch, watchdog):
     assert registered == [node_id, node_id]
     assert node.is_initialized and node.register_task is None
     assert availability_of(mqtt, node) == ["online"]
+
+
+def refresh_node(node_id):
+    node = fake_node(node_id)
+    node.is_supported = node.is_initialized = True
+    node.availability = "online"
+    return node
+
+
+def fake_network(nodes):
+    nodes = {node.id: node for node in nodes}
+    return SimpleNamespace(scanner=SimpleNamespace(nodes=nodes), get=nodes.get), nodes
+
+
+@pytest.mark.parametrize(
+    "attr, value",
+    [
+        ("is_supported", False),
+        ("is_initialized", False),
+        ("register_task", object()),
+        ("availability", "offline"),
+        ("firmware_upload_running", True),
+    ],
+)
+def test_refresh_skips_nodes_not_ready(attr, value):
+    node = refresh_node(2)
+    assert c2m.refresh_eligible(node)
+    setattr(node, attr, value)
+    assert not c2m.refresh_eligible(node)
+
+
+def test_refresh_node_states_sdo_error_skips_the_rest_of_the_node(monkeypatch):
+    calls = []
+    node, other = refresh_node(2), refresh_node(3)
+    entities = [
+        FakeEntity(node, calls),
+        FakeEntity(other, calls),
+        FakeEntity(node, calls, fails=1),
+        FakeEntity(node, calls),
+    ]
+    monkeypatch.setattr(c2m.Entity, "entities", classmethod(lambda cls: entities))
+    mqtt = FakeMqtt()
+
+    asyncio.run(c2m.refresh_node_states(mqtt, node))
+
+    assert (
+        calls == entities[:1] + entities[2:3]
+    )  # other node's entity untouched, last one skipped
+    assert node.is_initialized  # not registered again
+    assert availability_of(mqtt, node) == []
+
+
+def test_refresh_node_states_stops_when_the_node_reboots(monkeypatch):
+    calls = []
+    node = refresh_node(2)
+
+    class RebootingEntity(FakeEntity):
+        async def mqtt_initial_publish(self, mqtt_client):
+            await super().mqtt_initial_publish(mqtt_client)
+            node.reload_count += 1
+
+    entities = [RebootingEntity(node, calls), FakeEntity(node, calls)]
+    monkeypatch.setattr(c2m.Entity, "entities", classmethod(lambda cls: entities))
+    asyncio.run(c2m.refresh_node_states(FakeMqtt(), node))
+    assert calls == entities[:1]
+
+
+def test_state_refresher_round_robin_spread_over_the_interval(monkeypatch):
+    refreshed = []  # (node id, time)
+    network, nodes = fake_network([refresh_node(5), refresh_node(2), refresh_node(3)])
+    nodes[3].availability = "offline"  # skipped
+    interval = 0.4
+
+    async def refresh_node_states(mqtt_client, node):
+        refreshed.append((node.id, time.monotonic()))
+        if len(refreshed) == 2:
+            raise RuntimeError("unexpected")  # logged, the loop goes on
+        if len(refreshed) == 3:
+            nodes[4] = refresh_node(4)  # a new node joins the rotation
+
+    monkeypatch.setattr(c2m, "refresh_node_states", refresh_node_states)
+
+    async def run():
+        task = asyncio.create_task(c2m.state_refresher(FakeMqtt(), network, interval))
+        while len(refreshed) < 6:
+            await asyncio.sleep(0.01)
+        task.cancel()
+
+    asyncio.run(run())
+    assert [node_id for node_id, _ in refreshed] == [2, 5, 2, 4, 5, 2]
+    gaps = [b - a for (_, a), (_, b) in zip(refreshed, refreshed[1:])]
+    # 2 eligible nodes: interval / 2 apart, 3 nodes after node 4 joined: interval / 3
+    assert gaps[:2] == pytest.approx([interval / 2] * 2, abs=0.05)
+    assert gaps[3:] == pytest.approx([interval / 3] * 2, abs=0.05)
+
+
+def test_state_refresher_waits_when_no_node_is_ready(monkeypatch):
+    refreshed = []
+    network, nodes = fake_network([fake_node(2)])  # not registered
+
+    async def refresh_node_states(mqtt_client, node):
+        refreshed.append(node.id)
+
+    monkeypatch.setattr(c2m, "refresh_node_states", refresh_node_states)
+
+    async def run():
+        task = asyncio.create_task(c2m.state_refresher(FakeMqtt(), network, 0.2))
+        await asyncio.sleep(0.05)
+        nodes[2].__dict__.update(refresh_node(2).__dict__)  # registered meanwhile
+        await asyncio.sleep(0.25)
+        task.cancel()
+
+    asyncio.run(run())
+    assert refreshed == [2]  # first checked again after one interval
+
+
+def test_start_rejects_a_negative_state_refresh_interval():
+    with pytest.raises(ValueError):
+        asyncio.run(c2m.start(state_refresh_interval=-1))

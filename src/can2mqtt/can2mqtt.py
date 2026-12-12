@@ -688,6 +688,64 @@ async def republish_states(mqtt_client, can_network):
             await mqtt_client.publish(node.availability_topic, payload="online")
 
 
+def refresh_eligible(node):
+    """A node whose states state_refresher() may read: registered, online, not busy."""
+    return (
+        node.is_supported
+        and node.is_initialized
+        and node.register_task is None
+        and node.availability == "online"
+        and not node.firmware_upload_running
+    )
+
+
+async def refresh_node_states(mqtt_client, node):
+    """--state-refresh-interval: read the node's entity states over SDO and publish them (TPDOs lost
+    e.g. during a CAN gateway outage, issue #23). An SDO error skips the node until its next turn; it
+    still sends heartbeats, so it isn't registered again and its availability isn't touched.
+    """
+    reload_count = node.reload_count
+    for entity in Entity.entities():
+        if entity.node.id != node.id:
+            continue
+        if node.reload_count != reload_count:
+            return  # rebooted: registration publishes its states
+        try:
+            await entity.mqtt_initial_publish(mqtt_client)
+        except (SdoAbortedError, SdoCommunicationError) as e:
+            logger.warning(
+                "node %02x: state refresh: can't read state of %r: %r",
+                node.id,
+                entity,
+                e,
+            )
+            return
+
+
+async def state_refresher(mqtt_client, can_network, interval):
+    """Refresh one node at a time, round robin by node id, spread so each node is refreshed about once
+    per interval (no SDO burst every interval). Not cancelled: it stops with the process.
+    """
+    last_id = -1
+    while True:
+        started = time.monotonic()
+        delay = interval
+        try:
+            eligible = sorted(
+                node_id
+                for node_id in can_network.scanner.nodes
+                if (node := can_network.get(node_id)) and refresh_eligible(node)
+            )
+            if eligible:
+                delay = interval / len(eligible)
+                last_id = next((i for i in eligible if i > last_id), eligible[0])
+                logger.debug("node %02x: refreshing states", last_id)
+                await refresh_node_states(mqtt_client, can_network.get(last_id))
+        except Exception:
+            logger.exception("state refresh: unknown exception")
+        await asyncio.sleep(max(delay - (time.monotonic() - started), 0.1))
+
+
 async def mqtt_reader(mqtt_client, can_network, mqtt_topic_prefix):
     NODE_CMD = re.compile(
         f"{mqtt_topic_prefix}/node_cmd_([0-9a-f]{{3}})/(nmt|firmware|write|update|log_level)(/.*)?$"
@@ -897,6 +955,7 @@ async def start(
     watchdog_timeout=60,
     remote_log_level="NONE",
     max_parallel_registrations=4,
+    state_refresh_interval=0,
     **kwargs,
 ):
     global watchdog_timer, remote_log_mode
@@ -908,6 +967,8 @@ async def start(
         raise ValueError(
             f"invalid max_parallel_registrations: {max_parallel_registrations}"
         )
+    if state_refresh_interval < 0:
+        raise ValueError(f"invalid state_refresh_interval: {state_refresh_interval}")
 
     mqtt_server, extra_auth = parse_mqtt_server_url(mqtt_server)
     will = aiomqtt.Will(
@@ -938,7 +999,14 @@ async def start(
                     loop, firmware_dir, FirmwareHandler(can_network, mqtt_client)
                 )
 
+            refresher = []
+            if state_refresh_interval > 0:
+                logger.info("state refresh interval: %ss", state_refresh_interval)
+                refresher.append(
+                    state_refresher(mqtt_client, can_network, state_refresh_interval)
+                )
             await asyncio.gather(
+                *refresher,
                 can_reader(
                     can_network,
                     mqtt_client,

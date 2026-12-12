@@ -36,6 +36,12 @@ def main():
         help="how many nodes are registered at the same time (default: 4)",
     )
     parser.add_argument(
+        "--state-refresh-interval",
+        type=float,
+        help="re-read and publish every node's entity states over SDO about once every N seconds, one node "
+        "at a time, a safety net for lost state updates (default 0: off)",
+    )
+    parser.add_argument(
         "--remote-log-level",
         type=str.upper,
         choices=can2mqtt.remote_logs.REMOTE_LOG_LEVEL_CHOICES,

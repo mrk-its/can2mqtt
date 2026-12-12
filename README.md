@@ -122,6 +122,14 @@ again. The node must be registered within its `remote_logs: timeout:` (30 s by d
 
 The level can also be set over MQTT: `mosquitto_pub -t homeassistant/node_cmd_012/log_level -m DEBUG`.
 
+# State refresh
+
+State changes reach Home Assistant as CAN messages (TPDOs) sent by the node. If they are lost, e.g. while a
+network CAN gateway restarts, Home Assistant shows the old state until the next change. As a safety net,
+option `state_refresh_interval` / `--state-refresh-interval N` makes can2mqtt re-read all states about every
+`N` seconds (off by default). The nodes are read one at a time, spread over the interval, e.g. with `300`
+and 10 nodes one node every 30 s.
+
 # Development
 
 Developer documentation (architecture, design notes) is in [docs/](docs/README.md).
