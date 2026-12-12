@@ -1,26 +1,176 @@
+# Publishes a release: a GitHub release vX.Y.Z-bN marked pre-release goes to the beta channel (`dev`), a release vX.Y.Z
+# to stable (`main`, and `dev` if it is higher than `dev`'s version). The channel branch gets the new `version` in
+# config.yaml only after the images are on Docker Hub. See docs/specs/releases.md.
 name: "Publish"
 
 on:
   release:
     types: [published]
-
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to (re)publish, e.g. v0.2.13-b9"
+        required: true
+        type: string
+
+# one group for all releases: a stable release writes to `dev` too
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  IMAGE_PREFIX: docker.io/mrkits/image
+  IMAGE_NAME: can2mqtt
 
 jobs:
-  publish:
-    name: Publish
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.info.outputs.tag }}
+      version: ${{ steps.info.outputs.version }}
+      channel: ${{ steps.info.outputs.channel }}
+    steps:
+      - name: Release information
+        id: info
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          EVENT_PRERELEASE: ${{ github.event.release.prerelease }}
+        run: |
+          tag="$EVENT_TAG"
+          if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-b[0-9]+$ ]]; then
+            channel=beta
+          elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            channel=stable
+          else
+            echo "::error::Tag '$tag' is neither vX.Y.Z nor vX.Y.Z-bN"
+            exit 1
+          fi
+          if [[ "${{ github.event_name }}" == release ]]; then
+            prerelease="$EVENT_PRERELEASE"
+          else
+            prerelease=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isPrerelease --jq .isPrerelease)
+          fi
+          if [[ "$channel" == beta && "$prerelease" != true ]]; then
+            echo "::error::Beta tag $tag must be released as a pre-release"
+            exit 1
+          fi
+          if [[ "$channel" == stable && "$prerelease" == true ]]; then
+            echo "::error::Stable tag $tag must not be released as a pre-release"
+            exit 1
+          fi
+          {
+            echo "tag=$tag"
+            echo "version=${tag#v}"
+            echo "channel=$channel"
+          } >> "$GITHUB_OUTPUT"
+          echo "$tag -> version ${tag#v}, channel $channel"
+
+  test:
+    name: Test
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout the repository
-        uses: actions/checkout@v3
-      - name: Login to DockerHub
-        uses: docker/login-action@v2
+      - uses: actions/checkout@v6
         with:
-          username: ${{ vars.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-      - name: Publish
-        uses: home-assistant/builder@master
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
-          args: |
-            --amd64 --aarch64 \
-            --target .
+          python-version: "3.12"
+      - name: Install
+        run: pip install ".[dev]"
+      - name: pytest
+        run: pytest tests
+
+  build:
+    name: Build ${{ matrix.arch }} image
+    needs: [prepare, test]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: amd64
+            os: ubuntu-24.04
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ needs.prepare.outputs.tag }}
+          persist-credentials: false
+      - name: Set the version in the checkout
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: scripts/set-version.sh "$VERSION"
+      - name: Build and push image
+        uses: home-assistant/builder/actions/build-image@2026.09.0
+        with:
+          arch: ${{ matrix.arch }}
+          container-registry: docker.io
+          container-registry-username: ${{ vars.DOCKERHUB_USERNAME }}
+          container-registry-password: ${{ secrets.DOCKERHUB_TOKEN }}
+          cosign: "false"
+          image: ${{ env.IMAGE_PREFIX }}-${{ matrix.arch }}-${{ env.IMAGE_NAME }}
+          image-tags: |
+            ${{ needs.prepare.outputs.version }}
+          labels: |
+            io.hass.type=addon
+            io.hass.name=can2mqtt
+            io.hass.description=can2mqtt gateway
+            io.hass.url=https://github.com/${{ github.repository }}
+          push: "true"
+          version: ${{ needs.prepare.outputs.version }}
+
+  offer:
+    name: Offer ${{ needs.prepare.outputs.tag }} to Home Assistant
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install awesomeversion
+        run: pip install awesomeversion==24.6.0
+      - name: Write the version to the channel branches
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          CHANNEL: ${{ needs.prepare.outputs.channel }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # scripts from the workflow's own checkout, before switching branches
+          cp scripts/set-version.sh "$RUNNER_TEMP/"
+
+          offer() {
+            local branch=$1
+            git checkout -B "$branch" "origin/$branch"
+            local current
+            current=$(sed -n 's/^version: *"\(.*\)"/\1/p' config.yaml)
+            # never lower a branch's version (a stable release after a newer beta), and nothing to do if equal (re-run)
+            if ! python3 -c 'import sys; from awesomeversion import AwesomeVersion as V; sys.exit(V(sys.argv[1]) <= V(sys.argv[2]))' \
+                "$VERSION" "$current"; then
+              echo "$branch: has $current, not lower than $VERSION: unchanged"
+              return
+            fi
+            "$RUNNER_TEMP/set-version.sh" "$VERSION" config.yaml
+            git commit -m "release $TAG" config.yaml
+            git push origin "HEAD:$branch"
+            echo "$branch: $current -> $VERSION"
+          }
+
+          if [[ "$CHANNEL" == stable ]]; then
+            offer main
+          fi
+          offer dev

@@ -8,6 +8,7 @@ requires-python = ">=3.8"
 
 dependencies = [
     "canopen@git+https://github.com/mrk-its/canopen-asyncio#egg=feature-asyncio",
+    "python-can[multicast]>=4.0",
     "esp_usb_serial[esptool]@git+https://github.com/mrk-its/esphome-canbus-usb-serial",
     "aiomqtt<2",
     "pyserial",
@@ -22,7 +23,8 @@ can2mqtt = "main:main"
 
 [project.optional-dependencies]
 dev = [
-    "black"
+    "black",
+    "pytest",
 ]
 
 [tool.setuptools.package-data]

@@ -29,6 +29,26 @@ def main():
     parser.add_argument("-r", "--sdo-max-retries", type=int)
     parser.add_argument("-f", "--firmware-dir")
     parser.add_argument("-w", "--watchdog-timeout", type=int)
+    parser.add_argument(
+        "-p",
+        "--max-parallel-registrations",
+        type=int,
+        help="how many nodes are registered at the same time (default: 4)",
+    )
+    parser.add_argument(
+        "--state-refresh-interval",
+        type=float,
+        help="re-read and publish every node's entity states over SDO about once every N seconds, one node "
+        "at a time, a safety net for lost state updates (default 0: off)",
+    )
+    parser.add_argument(
+        "--remote-log-level",
+        type=str.upper,
+        choices=can2mqtt.remote_logs.REMOTE_LOG_LEVEL_CHOICES,
+        help="ESPHome log level to subscribe nodes with remote_logs: to, until a level is chosen with the "
+        "node's 'Remote log level' select in Home Assistant; NONE (default): not subscribed, AUTO: each node's "
+        "remote_logs: level",
+    )
     args = parser.parse_args()
 
     config_overrides = {

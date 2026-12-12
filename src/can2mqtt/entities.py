@@ -7,6 +7,8 @@ import math
 from canopen.objectdictionary import ODVariable, ODRecord
 from canopen.node import RemoteNode
 
+from .remote_logs import ESPHOME_LOG_LEVELS
+
 
 class OctetString(ODVariable):
     def __init__(self, name, index, subindex):
@@ -184,6 +186,8 @@ class Entity:
     TYPE_ID = None
     VERSION = 0
     PROPS = {}
+    # created by can2mqtt for every node (not listed in the node's EntityTypes)
+    BUILTIN = False
 
     @cached_property
     def METADATA_PROPERTIES(self):
@@ -199,10 +203,13 @@ class Entity:
         self.mqtt_topic_prefix = mqtt_topic_prefix
         self.caps = caps
 
-        # TODO: add some canbus id part to allow for many can busses
-        self.unique_id = f"can_{self.node.id:03x}_{self.entity_index:02x}"
+        self.unique_id = self.get_unique_id()
         self.props = {}
         self._entities[self.unique_id] = self
+
+    def get_unique_id(self):
+        # TODO: add some canbus id part to allow for many can busses
+        return f"can_{self.node.id:03x}_{self.entity_index:02x}"
 
     @classmethod
     def entities(cls):
@@ -321,6 +328,7 @@ class EntityRegistry:
 class Update(Entity):
     TYPE_ID = 255
     TYPE_NAME = "update"
+    BUILTIN = True
     STATES = [
         ("state_topic", str, str),
     ]
@@ -365,6 +373,20 @@ class Update(Entity):
         await mqtt_client.publish(state_topic, payload=payload, retain=False)
         await mqtt_client.publish(json_attr_topic, payload=payload, retain=False)
 
+    async def publish_upload_failed(self, mqtt_client, ver):
+        """Ends the progress publish_progress() started: without it Home Assistant keeps showing the update as in
+        progress until the node registers again."""
+        payload = json.dumps(
+            {
+                "installed_version": self.node.sw_version,
+                "latest_version": ver or self.node.sw_version,
+                "in_progress": False,
+                "update_percentage": None,
+            }
+        )
+        await mqtt_client.publish(self.get_state_topic(), payload=payload, retain=False)
+        await mqtt_client.publish(self.get_json_attributes_topic(), payload=payload, retain=False)
+
     async def mqtt_initial_publish(self, mqtt_client):
         await self.publish_version(mqtt_client, None)
 
@@ -385,6 +407,7 @@ class Update(Entity):
 class NMTStateSensor(Entity):
     TYPE_ID = 0
     TYPE_NAME = "sensor"
+    BUILTIN = True
     STATES = [
         ("state_topic", str, datatypes.UNSIGNED8),
     ]
@@ -396,6 +419,103 @@ class NMTStateSensor(Entity):
         config = super().get_mqtt_config()
         config["state_topic"] = self.get_state_topic()
         return config
+
+
+# key: (name, NMT command, device_class, enabled_by_default)
+NMT_BUTTONS = {
+    "restart": ("Restart", 0x81, "restart", True),
+    "start": ("NMT Start", 0x01, None, False),
+    "stop": ("NMT Stop", 0x02, None, False),
+    "pre_operational": ("NMT Pre-operational", 0x80, None, False),
+}
+
+
+class NMTButton(Entity):
+    """Sends an NMT command to the node (node_cmd_XXX/nmt topic) when pressed."""
+
+    TYPE_NAME = "button"
+    BUILTIN = True
+
+    def __init__(self, node, key, mqtt_topic_prefix):
+        self.key = key
+        self.name, self.command, self.device_class, self.enabled_by_default = (
+            NMT_BUTTONS[key]
+        )
+        super().__init__(node, None, mqtt_topic_prefix, 0)
+
+    def get_unique_id(self):
+        return f"can_{self.node.id:03x}_nmt_{self.key}"
+
+    def get_command_topic(self):
+        return f"{self.mqtt_topic_prefix}/node_cmd_{self.node.id:03x}/nmt"
+
+    def get_mqtt_config(self):
+        config = super().get_mqtt_config()
+        config["name"] = self.name
+        config["command_topic"] = self.get_command_topic()
+        config["payload_press"] = str(self.command)
+        config["entity_category"] = "config"
+        if self.device_class:
+            config["device_class"] = self.device_class
+        if not self.enabled_by_default:
+            config["enabled_by_default"] = False
+        return config
+
+    def __repr__(self):
+        return f"{self.__class__.__name__}(node_id=0x{self.node.id:02x}, key={self.key})"
+
+
+class RemoteLogLevelSelect(Entity):
+    """Remote log level of a node with esphome-canopen remote_logs: (OD 0x3100), chosen in Home Assistant.
+
+    The choice is kept in memory (node.remote_log_level) and applied again when the node reboots, so the reader
+    subscribes right after the boot-up and gets the boot logs from the node's buffer. The state is the level
+    subscribed to (node.log_level).
+    """
+
+    TYPE_NAME = "select"
+    BUILTIN = True
+    # level 0 is OFF here, not NONE: Home Assistant's MQTT select reads a "none" state as no option (unknown)
+    OPTIONS = ["OFF", *ESPHOME_LOG_LEVELS[1:]]
+
+    @classmethod
+    def level_name(cls, option):
+        """The ESPHome level name of a command payload (OFF or NONE: NONE), None if invalid."""
+        option = option.strip().upper()
+        if option == "OFF":
+            return "NONE"
+        return option if option in ESPHOME_LOG_LEVELS else None
+
+    def __init__(self, node, mqtt_topic_prefix):
+        super().__init__(node, None, mqtt_topic_prefix, 0)
+
+    def get_unique_id(self):
+        return f"can_{self.node.id:03x}_remote_log_level"
+
+    def get_command_topic(self):
+        return f"{self.mqtt_topic_prefix}/node_cmd_{self.node.id:03x}/log_level"
+
+    def get_state_topic(self):
+        return f"{self.mqtt_topic_prefix}/node_state_{self.node.id:03x}/log_level"
+
+    def get_mqtt_config(self):
+        config = super().get_mqtt_config()
+        config["name"] = "Remote log level"
+        config["options"] = self.OPTIONS
+        config["command_topic"] = self.get_command_topic()
+        config["state_topic"] = self.get_state_topic()
+        config["entity_category"] = "config"
+        config["icon"] = "mdi:text-box-search-outline"
+        return config
+
+    async def publish_state(self, mqtt_client):
+        level = getattr(self.node, "log_level", None) or 0
+        await mqtt_client.publish(
+            self.get_state_topic(), payload=self.OPTIONS[level], retain=False
+        )
+
+    async def mqtt_initial_publish(self, mqtt_client):
+        await self.publish_state(mqtt_client)
 
 
 def float_to_str(value):
@@ -427,6 +547,14 @@ class Sensor(StateMixin, Entity):
 
 
 class MinMaxValueMixin:
+    """Scaled UINT8 / UINT16 states and commands (OBJECT_DICTIONARY.md, "Scaled values").
+
+    Metadata 7 / 8 are the range of the encoding, not limits for Home Assistant: kept in
+    `self.scale`, out of the discovery config.
+    """
+
+    SCALE_PROPERTIES = ("min_value", "max_value")
+
     def canopen_metadata_properties(self):
         yield from super().canopen_metadata_properties()
         yield 7, "min_value"
@@ -434,24 +562,60 @@ class MinMaxValueMixin:
 
     def setup_object_dictionary(self, node, base_index):
         super().setup_object_dictionary(node, base_index)
-        logger.info("min max, setup od")
-        v = ODVariable("meta_min_value", base_index, 7)
-        v.data_type = datatypes.REAL32
-        node.object_dictionary[base_index].add_member(v)
-        v = ODVariable("meta_min_value", base_index, 8)
-        v.data_type = datatypes.REAL32
-        node.object_dictionary[base_index].add_member(v)
+        for sub, name in ((7, "meta_min_value"), (8, "meta_max_value")):
+            v = ODVariable(name, base_index, sub)
+            v.data_type = datatypes.REAL32
+            node.object_dictionary[base_index].add_member(v)
+
+    @cached_property
+    def scale(self):
+        return {}
+
+    def set_property(self, key, value):
+        if key in self.SCALE_PROPERTIES:
+            self.scale[key] = value
+        else:
+            super().set_property(key, value)
+
+    def scale_range(self):
+        return self.scale.get("min_value", 0.0), self.scale.get(
+            "max_value", self.N_LEVELS - 1.0
+        )
 
     def get_mqtt_state(self, state_key, value):
-        if value == self.N_LEVELS:
-            value2 = math.nan
-        else:
-            min_val = self.props.get("min_value", 0)
-            max_val = self.props.get("max_value", self.N_LEVELS - 1)
-            value2 = scale_from_wire(value, min_val, max_val, self.N_LEVELS)
+        value2 = scale_from_wire(value, *self.scale_range(), self.N_LEVELS)
         return super().get_mqtt_state(state_key, value2)
 
-    # TODO: add scaling for commands in get_can_cmd
+    def get_can_cmd(self, topic, value):
+        cmd_key, value = super().get_can_cmd(topic, value)
+        return cmd_key, scale_to_wire(value, *self.scale_range(), self.N_LEVELS)
+
+
+class NumberLimitsMixin:
+    """The number's own min / max / step (metadata 9..11), Home Assistant's `min` / `max` / `step`.
+
+    Nodes without them (older firmware): the range of a scaled encoding if there is one, else
+    Home Assistant's defaults.
+    """
+
+    def canopen_metadata_properties(self):
+        yield from super().canopen_metadata_properties()
+        yield 9, "min"
+        yield 10, "max"
+        yield 11, "step"
+
+    def setup_object_dictionary(self, node, base_index):
+        super().setup_object_dictionary(node, base_index)
+        for sub, name in ((9, "meta_min"), (10, "meta_max"), (11, "meta_step")):
+            v = ODVariable(name, base_index, sub)
+            v.data_type = datatypes.REAL32
+            node.object_dictionary[base_index].add_member(v)
+
+    def get_mqtt_config(self):
+        config = super().get_mqtt_config()
+        if "min" not in self.props and hasattr(self, "scale_range"):
+            config["min"], config["max"] = self.scale_range()
+        return config
 
 
 @EntityRegistry.register
@@ -663,7 +827,7 @@ class CoverV1(StateMixin, CommandMixin, Entity):
 
 
 @EntityRegistry.register
-class Number(StateMixin, CommandMixin, Entity):
+class Number(NumberLimitsMixin, StateMixin, CommandMixin, Entity):
     TYPE_ID = 8
     TYPE_NAME = "number"
 
@@ -675,7 +839,7 @@ class Number(StateMixin, CommandMixin, Entity):
 
 
 @EntityRegistry.register
-class Number8(MinMaxValueMixin, StateMixin, CommandMixin, Entity):
+class Number8(NumberLimitsMixin, MinMaxValueMixin, StateMixin, CommandMixin, Entity):
     TYPE_ID = 9
     TYPE_NAME = "number"
     N_LEVELS = 255
@@ -684,11 +848,12 @@ class Number8(MinMaxValueMixin, StateMixin, CommandMixin, Entity):
         yield "state_topic", float_to_str, datatypes.UNSIGNED8
 
     def commands(self):
-        yield "command_topic", int, datatypes.UNSIGNED8
+        # scaled to the wire by MinMaxValueMixin.get_can_cmd()
+        yield "command_topic", float, datatypes.UNSIGNED8
 
 
 @EntityRegistry.register
-class Number16(MinMaxValueMixin, StateMixin, CommandMixin, Entity):
+class Number16(NumberLimitsMixin, MinMaxValueMixin, StateMixin, CommandMixin, Entity):
     TYPE_ID = 10
     TYPE_NAME = "number"
     N_LEVELS = 65535
@@ -697,7 +862,8 @@ class Number16(MinMaxValueMixin, StateMixin, CommandMixin, Entity):
         yield "state_topic", float_to_str, datatypes.UNSIGNED16
 
     def commands(self):
-        yield "command_topic", int, datatypes.UNSIGNED16
+        # scaled to the wire by MinMaxValueMixin.get_can_cmd()
+        yield "command_topic", float, datatypes.UNSIGNED16
 
 
 ALARM_COMMANDS = {
