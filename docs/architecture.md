@@ -9,12 +9,18 @@ process exit code (`WATCHDOG_TIMEOUT_EXIT_CODE = 42` after a watchdog timeout).
 `start()` (`src/can2mqtt/can2mqtt.py`):
 
 1. creates the global `WatchdogTimer`, validates options;
-2. connects to MQTT with a last will of `offline` on `<prefix>/can2mqtt/status`, publishes `online`;
+2. creates the `MqttConnection` that every part of can2mqtt publishes through (see
+   [MQTT connection](#mqtt-connection));
 3. creates a `canopen.Network` and connects it to the CAN interface with the running event loop, so
    received frames are dispatched on the loop;
 4. starts the firmware directory watcher (`--firmware-dir`);
-5. runs `can_reader()` and `mqtt_reader()` with `asyncio.gather()` until one of them raises;
-6. on exit publishes `offline` availability for every supported node and for can2mqtt.
+5. runs `mqtt_session()`, `can_reader()` and `state_refresher()` (`--state-refresh-interval`) with
+   `asyncio.gather()` until one of them raises;
+6. on exit publishes `offline` availability for every supported node and for can2mqtt (while still
+   connected), then cancels `mqtt_session()`.
+
+The CAN side doesn't depend on the MQTT connection: nodes are discovered and registered, and the watchdog
+runs, while the broker is unreachable.
 
 ## Node lifecycle
 
@@ -113,6 +119,26 @@ stops it, registration publishes the states; so does a node that stops being eli
 upload starting (it holds the node's SDO lock for the whole image, the refresher would wait for it).
 
 ## MQTT
+
+### MQTT connection
+
+`mqtt_session()` connects to the broker with a last will of `offline` on `<prefix>/can2mqtt/status` and
+connects again whenever the connection is refused (e.g. code 5 while Home Assistant's Mosquitto starts)
+or lost (issue #17): after `MQTT_RECONNECT_DELAY` (2 s), doubled after each failure up to
+`MQTT_RECONNECT_MAX_DELAY` (10 s), without giving up. Each attempt uses a new `aiomqtt.Client`:
+aiomqtt 1.x doesn't wait for the broker's answer when a client is reused after an unexpected disconnect.
+
+On every connect it publishes `online`, starts `republish_all()` in the background (discovery configs,
+`HA_DISCOVERY_DELAY`, can2mqtt status, `republish_states()`: states and availability, the same as after a
+Home Assistant birth message) and runs `mqtt_reader()`. `mqtt_reader()` ends by itself with `MqttError`
+when the connection drops, between messages, so it is never cancelled inside an SDO transfer.
+
+The rest of can2mqtt holds the `MqttConnection`, never an aiomqtt client: it forwards to the current
+client. While disconnected, `publish()` drops the message (debug log) instead of raising, and a publish
+failing because the connection just dropped is dropped the same way: nothing is retained, the next
+connect republishes everything. `state_refresher()` pauses while disconnected.
+
+### Topics
 
 `mqtt_reader()` subscribes to `<prefix>/#`:
 

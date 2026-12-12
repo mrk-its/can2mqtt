@@ -1,4 +1,9 @@
 # v0.2.13 - unreleased
+- fix can2mqtt exiting when the MQTT connection is refused (e.g. while Home Assistant's Mosquitto starts) or
+  lost: it connects again (after 2 s, growing to every 10 s) and then republishes discovery configs, states and
+  availability. The CAN side keeps running meanwhile: nodes aren't registered again (#17)
+- fix nodes that are offline announced `online` (and their states read, each timing out) after a Home
+  Assistant restart
 - new option `state_refresh_interval` / `--state-refresh-interval N` (add-on: 300 s by default, CLI: off):
   re-read all entity states about every `N` seconds, one node at a time, so Home Assistant catches up with
   state changes whose CAN messages were lost, e.g. while a network CAN gateway restarted (#23)

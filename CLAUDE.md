@@ -26,9 +26,11 @@ Read `docs/architecture.md` before changing the main loop, registration, MQTT to
 reference and should be kept in step with the code. `docs/parallel-registration.md` covers registration tasks and
 heartbeat tracking.
 
-- `start()` in `src/can2mqtt/can2mqtt.py` runs `can_reader()` and `mqtt_reader()` under `asyncio.gather()`: an
-  exception escaping either one exits the process. Code reached from these loops (MQTT commands, the Home Assistant
-  birth message) must catch SDO errors itself.
+- `start()` in `src/can2mqtt/can2mqtt.py` runs `mqtt_session()` (connects and reconnects to MQTT, runs
+  `mqtt_reader()` per connection), `can_reader()` and `state_refresher()` under `asyncio.gather()`: an exception
+  escaping any of them exits the process (an `MqttError` only ends the connection, `mqtt_session()` reconnects).
+  Everything publishes through the `MqttConnection` wrapper, which drops messages while disconnected. Code reached
+  from these loops (MQTT commands, the Home Assistant birth message) must catch SDO errors itself.
 - **Node lifecycle:** nodes are discovered passively (`can_network.scanner.nodes`). `can_reader()` is a once-a-second
   supervisor: it creates the `RemoteNode`, attaches can2mqtt's own attributes to it (`is_initialized`,
   `register_task`, `availability`, …; table in `docs/architecture.md`), and starts a `registration_task()` for any

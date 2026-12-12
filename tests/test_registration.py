@@ -20,6 +20,8 @@ PREFIX = "homeassistant"
 
 
 class FakeMqtt:
+    connected = True
+
     def __init__(self):
         self.published = []
 

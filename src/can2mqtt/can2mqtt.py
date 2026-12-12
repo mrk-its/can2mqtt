@@ -65,6 +65,40 @@ WATCHDOG_TIMEOUT_EXIT_CODE = 42
 # min. time between publishing a node's discovery configs and its initial states
 HA_DISCOVERY_DELAY = 1.0
 
+# delay before reconnecting to the MQTT broker: doubled after each failed attempt, up to the max
+MQTT_RECONNECT_DELAY = 2.0
+MQTT_RECONNECT_MAX_DELAY = 10.0
+
+
+class MqttConnection:
+    """Stands for the MQTT client for the whole process (callbacks keep a reference to it) and forwards
+    to the client of the current connection, see mqtt_session(). While disconnected, publishing drops
+    the message instead of raising: nothing is retained, everything is republished after the next
+    connect. subscribe() / messages() are used inside a connection only."""
+
+    def __init__(self):
+        self.client = None
+
+    @property
+    def connected(self):
+        return self.client is not None
+
+    async def publish(self, topic, payload=None, *args, **kwargs):
+        client = self.client
+        if client is None:
+            logger.debug("MQTT disconnected, not published: %s", topic)
+            return
+        try:
+            await client.publish(topic, payload, *args, **kwargs)
+        except aiomqtt.MqttError as e:
+            logger.debug("MQTT publish of %s failed: %s", topic, e)
+
+    async def subscribe(self, *args, **kwargs):
+        return await self.client.subscribe(*args, **kwargs)
+
+    def messages(self, *args, **kwargs):
+        return self.client.messages(*args, **kwargs)
+
 
 class QuitException(Exception):
     def __init__(self, descr, exit_code=127):
@@ -662,12 +696,13 @@ background_tasks = set()
 
 
 async def republish_states(mqtt_client, can_network):
-    """After a Home Assistant restart: publish every entity's state and the nodes' availability. A node
-    that doesn't answer SDO is logged and skipped (its other entities too, each would time out again),
-    isn't announced online and is registered again by can_reader(); the others go on."""
+    """After a Home Assistant restart or an MQTT reconnect: publish every entity's state and the nodes'
+    availability. An offline node isn't read (each read would time out) and stays offline. A node that
+    doesn't answer SDO is logged and skipped (its other entities too, each would time out again), isn't
+    announced online and is registered again by can_reader(); the others go on."""
     failed = set()
     for entity in Entity.entities():
-        if entity.node.id in failed:
+        if entity.node.id in failed or entity.node.availability == "offline":
             continue
         try:
             await entity.mqtt_initial_publish(mqtt_client)
@@ -685,7 +720,19 @@ async def republish_states(mqtt_client, can_network):
     for node_id in can_network.scanner.nodes:
         node = can_network.get(node_id)
         if node and node.is_supported and node_id not in failed:
-            await mqtt_client.publish(node.availability_topic, payload="online")
+            await mqtt_client.publish(
+                node.availability_topic, payload=node.availability or "online"
+            )
+
+
+async def republish_all(mqtt_client, can_network, mqtt_topic_prefix):
+    """Everything Home Assistant needs after it restarted or can2mqtt reconnected: discovery configs,
+    can2mqtt's status, then (once Home Assistant subscribed) states and availability."""
+    for entity in Entity.entities():
+        await entity.publish_config(mqtt_client)
+    await asyncio.sleep(HA_DISCOVERY_DELAY)
+    await publish_can2mqtt_status(mqtt_client, mqtt_topic_prefix, "online")
+    await republish_states(mqtt_client, can_network)
 
 
 def refresh_eligible(node):
@@ -733,7 +780,7 @@ async def state_refresher(mqtt_client, can_network, interval):
         started = time.monotonic()
         delay = interval
         try:
-            eligible = sorted(
+            eligible = mqtt_client.connected and sorted(
                 node_id
                 for node_id in can_network.scanner.nodes
                 if (node := can_network.get(node_id)) and refresh_eligible(node)
@@ -770,13 +817,7 @@ async def mqtt_reader(mqtt_client, can_network, mqtt_topic_prefix):
 
             if message.topic.value == f"{mqtt_topic_prefix}/status":
                 if message.payload == b"online":
-                    for entity in Entity.entities():
-                        await entity.publish_config(mqtt_client)
-                    await asyncio.sleep(1.0)
-                    await publish_can2mqtt_status(
-                        mqtt_client, mqtt_topic_prefix, "online"
-                    )
-                    await republish_states(mqtt_client, can_network)
+                    await republish_all(mqtt_client, can_network, mqtt_topic_prefix)
                 continue
 
             entity = CommandMixin.get_entity_by_cmd_topic(message.topic.value)
@@ -944,6 +985,40 @@ class FirmwareHandler(firmware_scanner.BaseFirmwareEventHandler):
         self._update(node_id)
 
 
+async def mqtt_session(mqtt_client, can_network, mqtt_topic_prefix, make_client):
+    """Connects to the broker, and again after a refused or lost connection (issue #17): retried with a
+    growing delay, never gives up. Each connection gets a new aiomqtt client (aiomqtt 1.x doesn't reconnect
+    a client properly after an unexpected disconnect). After connecting, everything is republished in the
+    background while mqtt_reader() handles commands; mqtt_reader() isn't cancelled on a disconnect, it
+    ends by itself between messages (never inside an SDO transfer)."""
+    delay = MQTT_RECONNECT_DELAY
+    while True:
+        try:
+            async with make_client() as client:
+                mqtt_client.client = client
+                delay = MQTT_RECONNECT_DELAY
+                logger.info("MQTT connected")
+                await publish_can2mqtt_status(mqtt_client, mqtt_topic_prefix, "online")
+                task = asyncio.create_task(
+                    republish_all(mqtt_client, can_network, mqtt_topic_prefix)
+                )
+                background_tasks.add(task)
+                task.add_done_callback(_log_background_exception)
+                await mqtt_reader(mqtt_client, can_network, mqtt_topic_prefix)
+        except aiomqtt.MqttError as e:
+            logger.warning("MQTT: %s, reconnecting in %.0f s", e, delay)
+        finally:
+            mqtt_client.client = None
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, MQTT_RECONNECT_MAX_DELAY)
+
+
+def _log_background_exception(task):
+    background_tasks.discard(task)
+    if not task.cancelled() and task.exception():
+        logger.error("background task failed", exc_info=task.exception())
+
+
 async def start(
     mqtt_server="localhost",
     interface=None,
@@ -977,59 +1052,66 @@ async def start(
         get_can2mqtt_status_topic(mqtt_topic_prefix), b"offline", 1, retain=True
     )
     logger.info("server: %s, extra_auth: %s", mqtt_server, redact_auth(extra_auth))
-    async with aiomqtt.Client(mqtt_server, will=will, **extra_auth) as mqtt_client:
+    mqtt_client = MqttConnection()
+    can_network = canopen.Network()
+    # can_network.listeners.append(lambda msg: logger.debug("%s", msg))
+    loop = asyncio.get_running_loop()
+
+    if interface_opts_json:
+        can_kwargs = json.loads(interface_opts_json)
+    else:
+        can_kwargs = {}
+    can_network.connect(
+        loop=loop,
+        interface=interface,
+        channel=channel,
+        bitrate=bitrate,
+        **can_kwargs,
+    )
+
+    if firmware_dir:
+        firmware_scanner.init(
+            loop, firmware_dir, FirmwareHandler(can_network, mqtt_client)
+        )
+
+    # the CAN side runs for the whole process, independent of the MQTT connection
+    session = asyncio.create_task(
+        mqtt_session(
+            mqtt_client,
+            can_network,
+            mqtt_topic_prefix,
+            lambda: aiomqtt.Client(mqtt_server, will=will, **extra_auth),
+        )
+    )
+    tasks = [session]
+    if state_refresh_interval > 0:
+        logger.info("state refresh interval: %ss", state_refresh_interval)
+        tasks.append(state_refresher(mqtt_client, can_network, state_refresh_interval))
+    try:
+        await asyncio.gather(
+            *tasks,
+            can_reader(
+                can_network,
+                mqtt_client,
+                mqtt_topic_prefix=mqtt_topic_prefix,
+                semaphore=asyncio.Semaphore(max_parallel_registrations),
+                sdo_response_timeout=sdo_response_timeout,
+                sdo_max_retries=sdo_max_retries,
+            ),
+        )
+    except QuitException as e:
+        logger.info("quitting: %s, exit_code: %d", e, e.exit_code)
+        return e.exit_code
+    finally:
+        # while the session's connection is still up (gather doesn't cancel it)
+        logger.info("publishing offline status")
+        for node_id in can_network.scanner.nodes:
+            node = can_network.get(node_id)
+            if node and node.is_supported:
+                await mqtt_client.publish(node.availability_topic, payload="offline")
+        await publish_can2mqtt_status(mqtt_client, mqtt_topic_prefix, "offline")
+        session.cancel()
         try:
-            await publish_can2mqtt_status(mqtt_client, mqtt_topic_prefix, "online")
-            can_network = canopen.Network()
-            # can_network.listeners.append(lambda msg: logger.debug("%s", msg))
-            loop = asyncio.get_running_loop()
-
-            if interface_opts_json:
-                can_kwargs = json.loads(interface_opts_json)
-            else:
-                can_kwargs = {}
-            can_network.connect(
-                loop=loop,
-                interface=interface,
-                channel=channel,
-                bitrate=bitrate,
-                **can_kwargs,
-            )
-
-            if firmware_dir:
-                firmware_scanner.init(
-                    loop, firmware_dir, FirmwareHandler(can_network, mqtt_client)
-                )
-
-            refresher = []
-            if state_refresh_interval > 0:
-                logger.info("state refresh interval: %ss", state_refresh_interval)
-                refresher.append(
-                    state_refresher(mqtt_client, can_network, state_refresh_interval)
-                )
-            await asyncio.gather(
-                *refresher,
-                can_reader(
-                    can_network,
-                    mqtt_client,
-                    mqtt_topic_prefix=mqtt_topic_prefix,
-                    semaphore=asyncio.Semaphore(max_parallel_registrations),
-                    sdo_response_timeout=sdo_response_timeout,
-                    sdo_max_retries=sdo_max_retries,
-                ),
-                mqtt_reader(
-                    mqtt_client, can_network, mqtt_topic_prefix=mqtt_topic_prefix
-                ),
-            )
-        except QuitException as e:
-            logger.info("quitting: %s, exit_code: %d", e, e.exit_code)
-            return e.exit_code
-        finally:
-            logger.info("publishing offline status")
-            for node_id in can_network.scanner.nodes:
-                node = can_network.get(node_id)
-                if node and node.is_supported:
-                    await mqtt_client.publish(
-                        node.availability_topic, payload="offline"
-                    )
-            await publish_can2mqtt_status(mqtt_client, mqtt_topic_prefix, "offline")
+            await session
+        except (asyncio.CancelledError, aiomqtt.MqttError):
+            pass
